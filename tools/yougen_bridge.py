@@ -6,7 +6,7 @@ An explicitly supplied, already authorized Telethon session is required.
 
 import argparse
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 import json
 import os
 from pathlib import Path
@@ -82,6 +82,38 @@ def snapshot(message):
             'access_required': gated, 'buttons': buttons}
 
 
+@contextmanager
+def exclusive_session(path):
+    """One local client per .session file: concurrent use corrupts both processes."""
+    source = Path(path)
+    lock_file = source.with_suffix(source.suffix + '.lock').open('a+b')
+    try:
+        try:
+            lock_file.seek(0)
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise BridgeError('Сессия источника уже используется другим процессом на этом компьютере. '
+                              'Дождитесь завершения обработчика и повторите позже.') from None
+        yield
+    finally:
+        try:
+            lock_file.seek(0)
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        lock_file.close()
+
+
 def session_path(value):
     path = Path(value).expanduser().resolve()
     if path.suffix != '.session' or not path.is_file():
@@ -92,6 +124,18 @@ def session_path(value):
 
 @asynccontextmanager
 async def connection(path, api_id, api_hash, profile='independent', expected_user=None, *, inspect_provider=True):
+    from tools.provider_guard import current
+    guard = current.get()
+    if guard:
+        guard.check()
+    with exclusive_session(path):
+        async with _connection_body(path, api_id, api_hash, profile, expected_user,
+                                    inspect_provider=inspect_provider) as pair:
+            yield pair
+
+
+@asynccontextmanager
+async def _connection_body(path, api_id, api_hash, profile='independent', expected_user=None, *, inspect_provider=True):
     from telethon import TelegramClient
     from telethon.errors import FloodWaitError, PeerFloodError
     from tools.provider_guard import current, PacedClient

@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+import urllib.error
 import json
 from pathlib import Path
 import re
@@ -12,14 +13,12 @@ from urllib.parse import urlsplit
 
 from tools.yougen_bridge import BridgeError, connection, session_path
 from tools.yougen_queue import Queue
-from tools.yougen_worker import Panel, PanelHTTPError, process
+from tools.yougen_worker import Panel, process
 
 
 def error_summary(error):
     """Log only code-owned static messages, never remote bodies or credentials."""
     import ast
-    if isinstance(error, PanelHTTPError):
-        return 'BridgeError: ' + str(error)
     from tools.provider_guard import ProviderPaused
     if isinstance(error, ProviderPaused):
         return 'Очередь приостановлена до окончания ограничения или ручной проверки владельцем.'
@@ -57,6 +56,28 @@ class ClarificationRequired(BridgeError):
     def __init__(self, candidates):
         super().__init__('Нужно уточнить произведение.')
         self.candidates = candidates
+
+
+
+def transient_network(error):
+    """Panel/Telegram outages must not park the batch in review: the lease lapses instead."""
+    if isinstance(error, (TimeoutError, urllib.error.URLError, ConnectionError)):
+        return True
+    text = str(error)
+    return bool(re.search(r'API HTTP 5[0-9][0-9]|Сессия источника уже используется|request.py:1351', text))
+
+
+async def resolve_with_retry(client, source, payload, attempts=3, delay=20):
+    """Provider search sometimes returns a transient empty page; discovery transfers nothing yet."""
+    for attempt in range(attempts):
+        try:
+            return await resolve_result(client, source, payload)
+        except ClarificationRequired:
+            raise
+        except BridgeError:
+            if attempt == attempts - 1:
+                raise
+            await asyncio.sleep(delay)
 
 
 async def resolve_result(client, source, payload):
@@ -223,7 +244,7 @@ async def run_once(config, queue):
                 try:
                     async with connection(session_path(config['session']), config.get('api_id'), config.get('api_hash'),
                                           config.get('profile', 'desktop-copy'), config['user_id']) as (client, source):
-                        query, chosen = await resolve_result(client, source, batch['payload'])
+                        query, chosen = await resolve_with_retry(client, source, batch['payload'])
                         task = asyncio.create_task(discover(client, source, batch['payload'], chosen, source_query=query))
                         try:
                             while not task.done():
@@ -241,6 +262,9 @@ async def run_once(config, queue):
                                                      {'lease': batch['lease'], 'items': items})
                     return {'batch_id': batch['id'], **result}
                 except Exception as error:
+                    if transient_network(error):
+                        # The lease expires on its own; the batch stays queued instead of review.
+                        raise
                     await asyncio.to_thread(panel.request, f"batches/{batch['id']}/plan",
                                              {'lease': batch['lease'], 'error': str(error)[:200] if isinstance(error, BridgeError)
                                               else type(error).__name__})

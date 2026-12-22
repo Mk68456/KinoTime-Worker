@@ -52,7 +52,8 @@ class Guard:
         if number <= self.state['ignored']:
             return
         if re.search(r'подтверди.{0,30}не бот|прой[дт]и.{0,20}проверк|слишком (?:много|часто)|флуд|flood|spam.?block', text, re.I):
-            self.restrict(message_id=number)
+            if number > self.state["challenge"]:
+                self.restrict(message_id=number)
             self.check()
 
     async def pace(self):

@@ -3,6 +3,13 @@ import re
 import unicodedata
 
 
+def same_voice(left, right):
+    # Menu labels extend the studio name; the administrator may type a short form.
+    normalize = lambda value: ' '.join(value.casefold().replace('ё', 'е').split())
+    short, full = normalize(left), normalize(right)
+    return bool(short) and (short == full or short in full or full in short)
+
+
 def valid_voice_name(value):
     # A label supplied by the authenticated agent, never executable navigation.
     return (isinstance(value, str) and 1 <= len(value) <= 80 and value == value.strip()
