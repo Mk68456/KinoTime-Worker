@@ -14,19 +14,29 @@ def next_page(label):
                                             'следующая страница', 'следующая страница ➡️', 'вперёд', 'вперед'}
 
 
+def menu_state(message):
+    return tuple((b.text, getattr(b, 'data', None)) for row in message.buttons or [] for b in row)
+
+
 async def click(client, source, message, label):
     matches = [b for row in message.buttons or [] for b in row if b.text == label and getattr(b, 'data', None)]
     if len(matches) != 1:
         raise BridgeError('Меню изменилось или вариант неоднозначен.')
+    before = menu_state(message)
     try:
         result = await asyncio.wait_for(matches[0].click(), timeout=8)
     except asyncio.TimeoutError:
         # Some provider buttons edit the menu but never answer the callback.
         # Observe the result; never repeat a click whose outcome is uncertain.
-        current = await message_by_id(client, source, message.id)
-        before = [(b.text, getattr(b, 'data', None)) for row in message.buttons or [] for b in row]
-        after = [(b.text, getattr(b, 'data', None)) for row in current.buttons or [] for b in row]
-        if before == after:
+        for delay in (0, 2, 4, 6, 8):
+            if delay:
+                await asyncio.sleep(delay)
+            updated = await message_by_id(client, source, message.id)
+            if snapshot(updated)['access_required']:
+                raise BridgeError('Источник требует доступ. Проверьте Telegram.') from None
+            if menu_state(updated) != before:
+                break
+        else:
             raise BridgeError('Нет подтверждения перехода меню; повтор не выполнен.') from None
         result = None
     if result and getattr(result, 'message', None):
@@ -98,7 +108,7 @@ async def pages(client, source, card_id, pattern, *, select=None, max_pages=200)
         card = await message_by_id(client, source, card_id)
         if snapshot(card)['access_required']:
             raise BridgeError('Источник требует доступ.')
-        fingerprint = tuple((b.text, getattr(b, 'data', None)) for row in card.buttons or [] for b in row)
+        fingerprint = menu_state(card)
         if fingerprint in seen:
             raise BridgeError('Повтор страницы: обход остановлен без неполного плана.')
         seen.add(fingerprint)

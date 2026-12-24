@@ -100,7 +100,23 @@ class DiscoveryPageTests(unittest.IsolatedAsyncioTestCase):
         self.timeout = True
         first = self.card('1', '1/2', '>')
         with self.assertRaises(BridgeError):
-            await self.walk(first, first)
+            await self.walk(*([first] * 6))
+        self.assertEqual(self.clicks, ['>'])
+
+    async def test_timeout_waits_for_a_late_edit_without_clicking_again(self):
+        self.timeout = True
+        first = self.card('1', '1/2', '>')
+        last = self.card('2', '2/2', '>')
+        self.assertEqual(await self.walk(first, first, first, last, last), ['1', '2'])
+        self.assertEqual(self.clicks, ['>'])
+
+    async def test_late_access_notice_stops_immediately(self):
+        self.timeout = True
+        first = self.card('1', '1/2', '>')
+        blocked = self.card('2', '2/2', '>')
+        blocked.raw_text = 'Открыть видео'
+        with self.assertRaisesRegex(BridgeError, 'требует доступ'):
+            await self.walk(first, first, blocked)
         self.assertEqual(self.clicks, ['>'])
 
     async def test_timeout_with_confirmed_change_continues_without_retry(self):
