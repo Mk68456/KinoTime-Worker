@@ -1,12 +1,16 @@
 """Exercise full-series discovery against an in-memory Telegram conversation."""
+import tempfile
 import unittest
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from tools.yougen_discovery import discover
-from tools.yougen_worker import exact_video, observed_video, remember_video, wait_card
-from tools.yougen_bridge import BridgeError
+from tools.yougen_discovery import checked_progress, discover
+from tools.yougen_worker import (exact_video, observed_video, original_setting, remember_video,
+                                 video_dimensions, video_quality, wait_card)
+from tools.yougen_bridge import BridgeError, video_record
+from tools.series_progress import SeriesProgress
 
 
 class SeriesClient:
@@ -84,6 +88,43 @@ class SeriesClient:
 
 
 class SeriesDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_checkpoint_requires_same_batch_and_fresh_matching_telegram_file(self):
+        source = SimpleNamespace(id=7)
+        client = SeriesClient()
+        client.screen = 'main'
+        card = await client.get_messages(source, ids=42)
+        card.document.attributes = [SimpleNamespace(w=640, h=468)]
+        card.document.id = 99
+        client.get_messages = AsyncMock(return_value=card)
+        target = dict(title='Доктор Кто', year='1963', content_type='series', season=1, episode=1,
+                      voice='Любительский')
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'progress.json'
+            progress = SeriesProgress(path, 'one')
+            progress.save(1, 1, card, '480p', (640, 468))
+            progress.save(1, 2, None, None, None)
+            self.assertIsNone(SeriesProgress(path, 'two').get(1, 1))
+            self.assertIsNone(SeriesProgress(path, 'one').get(1, 2))
+            row = SeriesProgress(path, 'one').get(1, 1)
+            self.assertIs(await checked_progress(client, source, row, target), card)
+            self.assertIsNone(await checked_progress(client, source, row, {**target, 'episode': 2}))
+            card.document.id += 1
+            self.assertIsNone(await checked_progress(client, source, row, target))
+            card.noforwards = True
+            with self.assertRaises(BridgeError):
+                await checked_progress(client, source, row, target)
+            card.raw_text = ''
+            self.assertIsNone(video_record(card))
+
+    def test_cropped_frame_keeps_true_dimensions_in_its_catalogue_tier(self):
+        for height, quality in [(468, '480p'), (480, '480p'), (456, '480p'), (432, '360p'),
+                                (360, '360p'), (720, '720p'), (1080, '1080p'), (160, None)]:
+            with self.subTest(height=height):
+                video = SimpleNamespace(w=640, h=height)
+                card = SimpleNamespace(document=SimpleNamespace(attributes=[video]))
+                self.assertEqual(video_dimensions(card), (640, height))
+                self.assertEqual(video_quality(card), quality)
+
     async def test_reuse_checks_live_source_document_caption_and_permissions(self):
         client = SeriesClient()
         client.screen = 'main'
@@ -95,6 +136,8 @@ class SeriesDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         card.document.id = 99
         client.get_messages = AsyncMock(return_value=card)
         remember_video(source, payload, client.title, card)
+        self.assertEqual(original_setting(source, payload), '1080p')
+        self.assertEqual(original_setting(source, {**payload, 'year': '2005'}), '480p')
         self.assertIsNone(await observed_video(client, source, {**payload, 'year': '2005'}))
         client.get_messages.assert_not_awaited()
         self.assertIs(await observed_video(client, source, payload), card)
@@ -130,7 +173,7 @@ class SeriesDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 for message in messages if isinstance(messages, list) else [messages]:
                     if self.playing != (2, 2):
                         message.raw_text = message.raw_text.replace('Любительский', 'Перевод')
-                    message.document.attributes = [SimpleNamespace(w=640, h=480 if self.playing[0] == 1 else 720)]
+                    message.document.attributes = [SimpleNamespace(w=640, h=468 if self.playing[0] == 1 else 720)]
                 return messages
 
         payload = dict(query='Доктор Кто', title='Доктор Кто', year='1963', content_type='series',

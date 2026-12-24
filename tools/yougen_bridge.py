@@ -53,7 +53,7 @@ def video_record(message):
     # Do not mistake the provider's access placeholder or promotional video for a film.
     if re.search(r'смотреть рекламу|открыть видео|VIP.?доступ|бесплатный VIP', caption, re.I):
         return None
-    if document.size < 10_000_000:
+    if document.size < 10_000_000 or not caption.strip():
         return None
     match = re.search(r'(\d+) сезон\s+(\d+) серия', caption, re.I)
     if not match and not re.fullmatch(r'.+ \(.+ \[\d{3,4}p\]\)', caption.splitlines()[0].strip()):

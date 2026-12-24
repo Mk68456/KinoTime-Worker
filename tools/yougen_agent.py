@@ -245,7 +245,13 @@ async def run_once(config, queue):
                     async with connection(session_path(config['session']), config.get('api_id'), config.get('api_hash'),
                                           config.get('profile', 'desktop-copy'), config['user_id']) as (client, source):
                         query, chosen = await resolve_with_retry(client, source, batch['payload'])
-                        task = asyncio.create_task(discover(client, source, batch['payload'], chosen, source_query=query))
+                        options = {}
+                        if str(batch['payload'].get('voice', '')).lower().endswith(' [best]'):
+                            from tools.series_progress import SeriesProgress
+                            options['progress'] = SeriesProgress(Path(config['session']).with_name('series-progress.json'),
+                                                                 batch['id'])
+                        task = asyncio.create_task(discover(client, source, batch['payload'], chosen,
+                                                            source_query=query, **options))
                         try:
                             while not task.done():
                                 await asyncio.wait({task}, timeout=30)

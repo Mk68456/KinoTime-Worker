@@ -4,7 +4,7 @@ import re
 
 from tools.yougen_bridge import (BridgeError, VOICES, plain_label, message_by_id,
                                  snapshot, open_result, video_record)
-from tools.yougen_worker import exact_video, remember_video, video_height, wait_card
+from tools.yougen_worker import exact_video, remember_video, video_dimensions, video_quality, wait_card
 from tools.provider_identity import full_video_title_matches, video_label
 from tools.yougen_series import navigation_record, voice_menu
 
@@ -205,7 +205,10 @@ async def best_video(client, source, card, target, voice):
         await voice_menu(client, source, card.id, series=True)
         voices = await pages(client, source, card.id, r'.+')
         if voice not in voices:
-            if not any(voice_label(v) for v in voices if v not in {'Озвучки серии', 'Все озвучки', 'Озвучка'}):
+            unavailable = 'выбранная озвучка в этой серии еще не загружена' in (
+                getattr(card, 'raw_text', '') or '').casefold().replace('ё', 'е')
+            if not unavailable and not any(voice_label(v) for v in voices
+                                           if v not in {'Озвучки серии', 'Все озвучки', 'Озвучка'}):
                 raise BridgeError('Меню озвучек не распознано. Проверьте источник.')
             return card, None
         await pages(client, source, card.id, r'.+', select=voice)
@@ -223,13 +226,31 @@ async def best_video(client, source, card, target, voice):
     else:
         await menu(client, source, card.id, 'Назад')
         card = await message_by_id(client, source, card.id)
-    actual = f'{video_height(card)}p'
+    actual = video_quality(card)
     if actual not in QUALITIES or not exact_video(card, {**target, 'voice': voice, 'quality': actual}):
         raise BridgeError(f"Не подтверждены параметры видео S{target['season']}E{target['episode']}.")
     return card, actual
 
 
-async def discover(client, source, payload, result_title, *, source_query=None):
+async def checked_progress(client, source, row, target):
+    if not row:
+        return None
+    card = await client.get_messages(source, ids=row['message'])
+    if not card or card.out or card.sender_id != source.id or card.id != row['message']:
+        return None
+    from tools.provider_guard import observe
+    observe(card)
+    if getattr(card, 'noforwards', False) or snapshot(card)['access_required']:
+        raise BridgeError('Источник ограничил передачу. Проверьте доступ в Telegram.')
+    if (getattr(getattr(card, 'document', None), 'id', None) == row['document']
+            and video_dimensions(card) == (row.get('width'), row.get('height'))
+            and video_quality(card) == row['quality']
+            and exact_video(card, {**target, 'quality': row['quality']})):
+        return card
+    return None
+
+
+async def discover(client, source, payload, result_title, *, source_query=None, progress=None):
     requested = payload.get('voice') or ''
     best = re.fullmatch(r'(.+?)\s+\[best\]', requested, re.I)
     if best and (payload['content_type'] != 'series' or not voice_label(best[1])):
@@ -272,11 +293,24 @@ async def discover(client, source, payload, result_title, *, source_query=None):
         if number == 1 or number % 10 == 0 or number == len(positions):
             print(f'Обход: {number}/{len(positions)}, сезон {season}, серия {episode}', flush=True)
         target = {**payload, 'season': season, 'episode': episode}
+        if best and progress:
+            row = progress.get(season, episode)
+            saved = await checked_progress(client, source, row, {**target, 'voice': best[1]})
+            if saved:
+                # Keep the new navigation card active. The old one may have no menu.
+                plan.append({**base, 'season': season, 'episode': episode, 'voice': best[1], 'quality': row['quality']})
+                remember_video(source, plan[-1], result_title, saved)
+                print(f"Видео S{season}E{episode} {row['width']}x{row['height']} {row['quality']} (проверено)", flush=True)
+                continue
         if series:
             card = await episode_card(client, source, card, before, target)
         if best:
             card, quality = await best_video(client, source, card, target, best[1])
+            if progress:
+                progress.save(season, episode, card, quality, video_dimensions(card))
             if quality:
+                width, height = video_dimensions(card)
+                print(f'Видео S{season}E{episode} {width}x{height} {quality}', flush=True)
                 plan.append({**base, 'season': season, 'episode': episode, 'voice': best[1], 'quality': quality})
                 remember_video(source, plan[-1], result_title, card)
             else:

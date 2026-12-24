@@ -75,11 +75,23 @@ class Panel:
             raise PanelHTTPError(error.code, request.get_method(), path) from None
 
 
-def video_height(message):
+def video_dimensions(message):
     """Read Telegram's video dimensions independently of the provider's caption."""
     for attr in getattr(getattr(message, 'document', None), 'attributes', ()) or ():
-        if type(getattr(attr, 'h', None)) is int and attr.h > 0 and getattr(attr, 'w', 0) > 0:
-            return attr.h
+        width, height = getattr(attr, 'w', None), getattr(attr, 'h', None)
+        if type(width) is int and type(height) is int and width > 0 and height > 0:
+            return width, height
+    return None
+
+
+def video_quality(message):
+    """Map the actual frame to a supported tier. Allow up to 5% vertical cropping."""
+    dimensions = video_dimensions(message)
+    if dimensions:
+        _, height = dimensions
+        for tier in (2160, 1440, 1080, 720, 480, 360, 240):
+            if 100 * height >= 95 * tier:
+                return f'{tier}p'
     return None
 
 
@@ -93,9 +105,8 @@ def exact_video(message, payload):
             or record['season'] != payload['season']
             or record['episode'] != payload['episode']):
         return None
-    height = video_height(message) if record['season'] else None
-    if height in {240, 360, 480, 720, 1080, 1440, 2160}:
-        record['quality'] = f'{height}p'
+    if record['season'] and video_dimensions(message):
+        record['quality'] = video_quality(message)
     if record['quality'] != payload['quality']:
         return None
     return record
@@ -116,7 +127,17 @@ def remember_video(source, payload, result_title, card):
         return
     if len(_observed) >= 5000:
         _observed.pop(next(iter(_observed)))
-    _observed[_reference_key(source, payload, result_title)] = (time.monotonic(), card.id, document_id)
+    _observed[_reference_key(source, payload, result_title)] = (
+        time.monotonic(), card.id, document_id, video_record(card)['quality'])
+
+
+def original_setting(source, payload):
+    """The provider's selected menu label can differ from the actual delivered tier."""
+    found = _observed.get(_reference_key(source, payload, payload['result_title']))
+    if (found and not payload.get('provider_binding') and not payload.get('identity')
+            and time.monotonic() - found[0] <= 6 * 3600):
+        return found[3]
+    return payload['quality']
 
 
 async def observed_video(client, source, payload):
@@ -134,7 +155,7 @@ async def observed_video(client, source, payload):
     if snapshot(card)['access_required'] or getattr(card, 'noforwards', False):
         raise BridgeError('Источник ограничил передачу. Проверьте доступ в Telegram.')
     if (getattr(getattr(card, 'document', None), 'id', None) == found[2]
-            and f'{video_height(card)}p' == payload['quality'] and exact_video(card, payload)):
+            and video_quality(card) == payload['quality'] and exact_video(card, payload)):
         return card
     return None
 
@@ -250,6 +271,7 @@ async def process(queue, job, config, panel_override=None):
         if len(indices) != 1:
             raise BridgeError('Не найден единственный результат с выбранным названием.')
         queue.update(job_id, 'opening')
+        setting = original_setting(source, payload)
         card = await observed_video(client, source, payload)
         if card is None:
             await open_result(client, source, payload['query'], indices[0], payload['result_title'],
@@ -278,9 +300,9 @@ async def process(queue, job, config, panel_override=None):
                 await voice_menu(client, source, card.id, series=payload['content_type']=='series')
                 await pages(client, source, card.id, r'.+', select=payload['voice'], max_pages=10)
                 card = await wait_card(client, source, before, payload, voice=payload['voice'], target_episode=True)
-            if not exact_video(card, payload) and video_record(card)['quality'] != payload['quality']:
+            if not exact_video(card, payload) and video_record(card)['quality'] != setting:
                 queue.update(job_id, 'selecting_quality')
-                await select_variant(client, source, card, 'Качество', payload['quality'])
+                await select_variant(client, source, card, 'Качество', setting)
             card = await wait_card(client, source, max(before, card.id - 1), payload, exact=True)
         record = exact_video(card, payload)
         queue.update(job_id, 'video_verified', details={'video': record})
